@@ -34,10 +34,10 @@ app.post("/api/v1/uploads/sign",authRequired,asyncRoute(async(req,res)=>{
  const resourceType=String(mimeType).startsWith("image/")?"image":(String(mimeType).startsWith("video/")||String(mimeType).startsWith("audio/"))?"video":"raw";
  const timestamp=Math.floor(Date.now()/1000);
  const folder="licenca-news/"+req.user.sub;
- const publicId=randomUUID();
- const params={folder,public_id:publicId,timestamp,type:"authenticated"};
+ const publicId=folder+"/"+randomUUID();
+ const params={public_id:publicId,timestamp,type:"authenticated"};
  const signature=cloudinary.utils.api_sign_request(params,process.env.CLOUDINARY_API_SECRET);
- res.json({cloudName:process.env.CLOUDINARY_CLOUD_NAME,apiKey:process.env.CLOUDINARY_API_KEY,resourceType,deliveryType:"authenticated",folder,publicId,timestamp,signature});
+ res.json({cloudName:process.env.CLOUDINARY_CLOUD_NAME,apiKey:process.env.CLOUDINARY_API_KEY,resourceType,deliveryType:"authenticated",publicId,timestamp,signature});
 }));
 app.get("/health",(req,res)=>res.json({status:"ok",service:"licenca-news-api"}));
 app.get("/api/v1/info",(req,res)=>res.json({name:"Licença News API",version:"1.0.0",payments:"external_between_parties",licensing:"direct_authorization",licenseIssuance:"publisher_confirmation"}));
@@ -110,7 +110,7 @@ app.post("/api/v1/content",authRequired,asyncRoute(async(req,res)=>{
   const folder="licenca-news/"+req.user.sub+"/";
   if(!String(asset.publicId).startsWith(folder))return res.status(403).json({error:"Arquivo não pertence à sua conta."});
   const remote=await cloudinary.api.resource(asset.publicId,{resource_type:asset.resourceType,type:"authenticated"});
-  if(remote.public_id!==asset.publicId||!String(remote.folder||"").startsWith("licenca-news/"+req.user.sub))return res.status(403).json({error:"Não foi possível validar a propriedade do arquivo."});
+  if(remote.public_id!==asset.publicId||!String(remote.public_id).startsWith(folder))return res.status(403).json({error:"Não foi possível validar a propriedade do arquivo."});
   verifiedAssets.push({publicId:remote.public_id,resourceType:remote.resource_type,deliveryType:remote.type,format:remote.format||asset.format||"",originalFilename:String(asset.originalFilename||"arquivo").slice(0,255),mimeType:String(asset.mimeType||"application/octet-stream").slice(0,150),bytes:Number(remote.bytes||asset.bytes||0)});
  }
  const item=await transaction(async client=>{
