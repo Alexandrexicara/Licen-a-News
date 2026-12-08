@@ -101,10 +101,17 @@ app.get("/api/v1/content",asyncRoute(async(req,res)=>{
 app.post("/api/v1/content",authRequired,asyncRoute(async(req,res)=>{
  const wooviState=await query("SELECT consented_at,payout_permission_status,payout_permission_verified_at FROM user_woovi_accounts WHERE user_id=$1",[req.user.sub]);
  if(!wooviState.rowCount||!wooviState.rows[0].consented_at||wooviState.rows[0].payout_permission_status!=="verified"||!wooviState.rows[0].payout_permission_verified_at)return res.status(403).json({error:"Para publicar, conecte a Woovi, aceite a comissão de 15% e confirme a permissão Pix Out da sua conta.",code:"WOOVI_AUTHORIZATION_REQUIRED"});
- const {contentType,title,summary="",canonicalUrl="",sourceName="",authorName="",rightsEvidenceUrl="",rightsDeclaration,assets=[]}=req.body||{};
- const allowedTypes=["article","photo","video","audio","document","artwork","series"];
- if(!allowedTypes.includes(contentType)||!String(title||"").trim()||!rightsDeclaration||!Array.isArray(assets)||assets.length<1||assets.length>20)return res.status(400).json({error:"Informe tipo, título, declaração de direitos e pelo menos um arquivo (máximo de 20)."});
- if(!configureCloudinary())return res.status(503).json({error:"Cloudinary não configurado. Nenhum conteúdo foi publicado.",code:"CLOUDINARY_NOT_CONFIGURED"});
+ const {contentType,title,summary="",canonicalUrl="",sourceName="",authorName="",rightsEvidenceUrl="",rightsDeclaration,assets=[],salePriceCents,saleMode="individual",parentContentId=null,seasonNumber=null,episodeNumber=null}=req.body||{};
+ const allowedTypes=["article","photo","video","audio","document","artwork","series","episode"];
+ const price=Number(salePriceCents);
+ if(!allowedTypes.includes(contentType)||!String(title||"").trim()||!rightsDeclaration||!Number.isSafeInteger(price)||price<1||!Array.isArray(assets)||assets.length>20)return res.status(400).json({error:"Informe tipo, título, declaração de direitos, preço válido e arquivos (máximo de 20)."});
+ if(contentType!=="series"&&assets.length<1)return res.status(400).json({error:"Envie pelo menos um arquivo para este produto."});
+ if(contentType==="series"&&assets.length>0)return res.status(400).json({error:"Cadastre a série primeiro. Os vídeos devem ser adicionados como episódios."});
+ if(!["individual","bundle"].includes(saleMode)||(contentType==="series"&&saleMode!=="bundle")||(contentType==="episode"&&saleMode!=="individual"))return res.status(400).json({error:"Formato de venda inválido para este tipo de conteúdo."});
+ if(contentType==="episode"&&(!parentContentId||!Number.isInteger(Number(episodeNumber))||Number(episodeNumber)<1||!Number.isInteger(Number(seasonNumber))||Number(seasonNumber)<1))return res.status(400).json({error:"Selecione uma série e informe temporada e número do episódio."});
+ if(contentType!=="episode"&&(parentContentId||episodeNumber||seasonNumber))return res.status(400).json({error:"Dados de episódio só podem ser usados em um episódio."});
+ if(!configureCloudinary()&&assets.length)return res.status(503).json({error:"Cloudinary não configurado. Nenhum conteúdo foi publicado.",code:"CLOUDINARY_NOT_CONFIGURED"});
+ if(contentType==="episode"){const parent=await query("SELECT id FROM content_items WHERE id=$1 AND owner_user_id=$2 AND content_type='series'",[parentContentId,req.user.sub]);if(!parent.rowCount)return res.status(400).json({error:"A série selecionada não existe ou não pertence à sua conta."});}
  const verifiedAssets=[];
  for(const asset of assets){
   if(!asset?.publicId||!["image","video","raw"].includes(asset.resourceType)||asset.deliveryType!=="authenticated")return res.status(400).json({error:"Metadados de arquivo inválidos."});
@@ -115,20 +122,22 @@ app.post("/api/v1/content",authRequired,asyncRoute(async(req,res)=>{
   verifiedAssets.push({publicId:remote.public_id,resourceType:remote.resource_type,deliveryType:remote.type,format:remote.format||asset.format||"",originalFilename:String(asset.originalFilename||"arquivo").slice(0,255),mimeType:String(asset.mimeType||"application/octet-stream").slice(0,150),bytes:Number(remote.bytes||asset.bytes||0)});
  }
  const item=await transaction(async client=>{
-  const created=await client.query("INSERT INTO content_items(owner_user_id,content_type,title,summary,canonical_url,asset_url,source_name,author_name,rights_evidence_url,rights_declaration) VALUES($1,$2,$3,$4,$5,NULL,$6,$7,$8,$9) RETURNING *",[req.user.sub,contentType,String(title).trim(),summary,canonicalUrl,sourceName,authorName,rightsEvidenceUrl,rightsDeclaration]);
+  const created=await client.query("INSERT INTO content_items(owner_user_id,content_type,title,summary,canonical_url,asset_url,source_name,author_name,rights_evidence_url,rights_declaration,sale_price_cents,sale_mode,parent_content_id,season_number,episode_number) VALUES($1,$2,$3,$4,$5,NULL,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *",[req.user.sub,contentType,String(title).trim(),summary,canonicalUrl,sourceName,authorName,rightsEvidenceUrl,rightsDeclaration,price,saleMode,parentContentId,seasonNumber,episodeNumber]);
   for(const asset of verifiedAssets)await client.query("INSERT INTO content_assets(content_id,owner_user_id,cloudinary_public_id,resource_type,delivery_type,format,original_filename,mime_type,bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",[created.rows[0].id,req.user.sub,asset.publicId,asset.resourceType,asset.deliveryType,asset.format,asset.originalFilename,asset.mimeType,asset.bytes]);
+  const offerTerms=contentType==="series"?"Pacote completo da série "+String(title).trim():"Acesso individual ao conteúdo digital: "+String(title).trim();
+  await client.query("INSERT INTO license_offers(content_id,owner_user_id,purpose,price_cents,currency,territory,duration_days,exclusive,terms,active) VALUES($1,$2,'reproduction',$3,'BRL','BR',365,false,$4,true)",[created.rows[0].id,req.user.sub,price,offerTerms]);
   return {...created.rows[0],assets:verifiedAssets.map(a=>({original_filename:a.originalFilename,mime_type:a.mimeType,bytes:a.bytes}))};
  });
  res.status(201).json({item,message:"Conteúdo e arquivos enviados com armazenamento protegido no Cloudinary."});
 }));
-app.get("/api/v1/content/mine",authRequired,asyncRoute(async(req,res)=>{const r=await query("SELECT c.*,COALESCE(json_agg(json_build_object('id',a.id,'original_filename',a.original_filename,'mime_type',a.mime_type,'bytes',a.bytes)) FILTER (WHERE a.id IS NOT NULL),'[]'::json) AS assets FROM content_items c LEFT JOIN content_assets a ON a.content_id=c.id WHERE c.owner_user_id=$1 GROUP BY c.id ORDER BY c.created_at DESC",[req.user.sub]);res.json({items:r.rows});}));
+app.get("/api/v1/content/mine",authRequired,asyncRoute(async(req,res)=>{const r=await query("SELECT c.*,p.title AS parent_series_title,COALESCE(json_agg(json_build_object('id',a.id,'original_filename',a.original_filename,'mime_type',a.mime_type,'bytes',a.bytes)) FILTER (WHERE a.id IS NOT NULL),'[]'::json) AS assets FROM content_items c LEFT JOIN content_items p ON p.id=c.parent_content_id LEFT JOIN content_assets a ON a.content_id=c.id WHERE c.owner_user_id=$1 GROUP BY c.id,p.title ORDER BY c.created_at DESC",[req.user.sub]);res.json({items:r.rows});}));
 app.get("/api/v1/content/:id/assets/:assetId/download",authRequired,asyncRoute(async(req,res)=>{
  if(!configureCloudinary())return res.status(503).json({error:"Cloudinary não configurado."});
  const found=await query("SELECT a.*,c.owner_user_id FROM content_assets a JOIN content_items c ON c.id=a.content_id WHERE c.id=$1 AND a.id=$2 AND c.status='approved'",[req.params.id,req.params.assetId]);
  if(!found.rowCount)return res.status(404).json({error:"Arquivo não encontrado."});
  const asset=found.rows[0];
  let authorized=asset.owner_user_id===req.user.sub;
- if(!authorized){const license=await query("SELECT 1 FROM issued_licenses WHERE content_id=$1 AND buyer_user_id=$2 AND status='active' AND starts_at<=now() AND expires_at>now() LIMIT 1",[req.params.id,req.user.sub]);authorized=license.rowCount>0;}
+ if(!authorized){const license=await query("SELECT 1 FROM issued_licenses WHERE content_id IN ($1,COALESCE((SELECT parent_content_id FROM content_items WHERE id=$1),$1)) AND buyer_user_id=$2 AND status='active' AND starts_at<=now() AND expires_at>now() LIMIT 1",[req.params.id,req.user.sub]);authorized=license.rowCount>0;}
  if(!authorized)return res.status(403).json({error:"Acesso ao arquivo não autorizado. É necessária uma licença ativa."});
  const url=cloudinary.utils.private_download_url(asset.cloudinary_public_id,asset.format,{resource_type:asset.resource_type,type:"authenticated",expires_at:Math.floor(Date.now()/1000)+300,attachment:true});
  res.json({url,expiresInSeconds:300});
@@ -230,7 +239,13 @@ app.use((err,req,res,next)=>{
 });
 async function ensureMediaSchema(){
  await query(`ALTER TABLE content_items DROP CONSTRAINT IF EXISTS content_items_content_type_check;
- ALTER TABLE content_items ADD CONSTRAINT content_items_content_type_check CHECK (content_type = ANY (ARRAY['article','photo','video','audio','document','artwork','series']));
+ ALTER TABLE content_items ADD CONSTRAINT content_items_content_type_check CHECK (content_type = ANY (ARRAY['article','photo','video','audio','document','artwork','series','episode']));
+ ALTER TABLE content_items ADD COLUMN IF NOT EXISTS sale_price_cents BIGINT NOT NULL DEFAULT 0;
+ ALTER TABLE content_items ADD COLUMN IF NOT EXISTS sale_mode TEXT NOT NULL DEFAULT 'individual';
+ ALTER TABLE content_items ADD COLUMN IF NOT EXISTS parent_content_id BIGINT REFERENCES content_items(id) ON DELETE CASCADE;
+ ALTER TABLE content_items ADD COLUMN IF NOT EXISTS season_number INTEGER;
+ ALTER TABLE content_items ADD COLUMN IF NOT EXISTS episode_number INTEGER;
+ CREATE INDEX IF NOT EXISTS content_items_parent_episode_idx ON content_items(parent_content_id,season_number,episode_number);
  CREATE TABLE IF NOT EXISTS content_assets (
   id BIGSERIAL PRIMARY KEY,
   content_id BIGINT NOT NULL REFERENCES content_items(id) ON DELETE CASCADE,
