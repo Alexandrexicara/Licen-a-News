@@ -3,7 +3,7 @@ const $=s=>document.querySelector(s);
 let token=localStorage.getItem("ln_token")||"";
 if(token&&$("#accountOpen"))$("#accountOpen").hidden=false;
 let authMode="login";
-const labels={article:"Artigo",photo:"Fotografia",video:"Vídeo",audio:"Áudio",series:"Série",document:"Documento",artwork:"Arte"};
+const labels={article:"Artigo",photo:"Fotografia",video:"Vídeo",audio:"Áudio",series:"Série",episode:"Episódio",document:"Documento",artwork:"Arte"};
 document.querySelectorAll('#authForm input[type="password"]').forEach(input=>{const wrap=document.createElement("span");wrap.className="password-field";input.parentNode.insertBefore(wrap,input);wrap.appendChild(input);const eye=document.createElement("button");eye.type="button";eye.className="password-toggle";eye.textContent="👁";eye.setAttribute("aria-label","Mostrar senha");eye.title="Mostrar senha";eye.addEventListener("click",()=>{const show=input.type==="password";input.type=show?"text":"password";eye.setAttribute("aria-label",show?"Ocultar senha":"Mostrar senha");eye.title=show?"Ocultar senha":"Mostrar senha"});wrap.appendChild(eye)});
 function toast(msg){const el=$("#toast");el.textContent=msg;el.classList.add("show");setTimeout(()=>el.classList.remove("show"),3000)}
 async function api(path,options={}){const headers={"Content-Type":"application/json",...(options.headers||{})};if(token)headers.Authorization="Bearer "+token;const r=await fetch(API+path,{...options,headers});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.error||"Não foi possível concluir a solicitação");return data}
