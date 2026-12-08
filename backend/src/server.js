@@ -1,5 +1,6 @@
 import "dotenv/config";
 import express from "express";
+import { v2 as cloudinary } from "cloudinary";
 import cors from "cors";
 import helmet from "helmet";
 import bcrypt from "bcryptjs";
@@ -19,6 +20,25 @@ app.use("/api/v1/woovi",authRequired,wooviRouter);
 app.use("/api/v1/assistant",optionalAuth,assistantRouter);
 const asyncRoute=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const cleanUser=r=>({id:r.id,email:r.email,name:r.name,role:r.role,accountType:r.account_type});
+const cloudinaryConfig=()=>({
+ cloud_name:process.env.CLOUDINARY_CLOUD_NAME,
+ api_key:process.env.CLOUDINARY_API_KEY,
+ api_secret:process.env.CLOUDINARY_API_SECRET
+});
+const cloudinaryReady=()=>Object.values(cloudinaryConfig()).every(Boolean);
+function configureCloudinary(){if(!cloudinaryReady())return false;cloudinary.config({...cloudinaryConfig(),secure:true});return true;}
+app.post("/api/v1/uploads/sign",authRequired,asyncRoute(async(req,res)=>{
+ if(!configureCloudinary())return res.status(503).json({error:"Armazenamento de arquivos ainda não configurado. O administrador precisa adicionar as credenciais do Cloudinary no Render.",code:"CLOUDINARY_NOT_CONFIGURED"});
+ const {filename,mimeType,bytes}=req.body||{};
+ if(!filename||!mimeType||!Number.isInteger(Number(bytes))||Number(bytes)<1||Number(bytes)>100*1024*1024)return res.status(400).json({error:"Arquivo inválido. O limite atual é de 100 MB por arquivo."});
+ const resourceType=String(mimeType).startsWith("image/")?"image":(String(mimeType).startsWith("video/")||String(mimeType).startsWith("audio/"))?"video":"raw";
+ const timestamp=Math.floor(Date.now()/1000);
+ const folder="licenca-news/"+req.user.sub;
+ const publicId=randomUUID();
+ const params={folder,public_id:publicId,timestamp,type:"authenticated"};
+ const signature=cloudinary.utils.api_sign_request(params,process.env.CLOUDINARY_API_SECRET);
+ res.json({cloudName:process.env.CLOUDINARY_CLOUD_NAME,apiKey:process.env.CLOUDINARY_API_KEY,resourceType,deliveryType:"authenticated",folder,publicId,timestamp,signature});
+}));
 app.get("/health",(req,res)=>res.json({status:"ok",service:"licenca-news-api"}));
 app.get("/api/v1/info",(req,res)=>res.json({name:"Licença News API",version:"1.0.0",payments:"external_between_parties",licensing:"direct_authorization",licenseIssuance:"publisher_confirmation"}));
 
@@ -80,12 +100,38 @@ app.get("/api/v1/content",asyncRoute(async(req,res)=>{
 app.post("/api/v1/content",authRequired,asyncRoute(async(req,res)=>{
  const wooviState=await query("SELECT consented_at,payout_permission_status,payout_permission_verified_at FROM user_woovi_accounts WHERE user_id=$1",[req.user.sub]);
  if(!wooviState.rowCount||!wooviState.rows[0].consented_at||wooviState.rows[0].payout_permission_status!=="verified"||!wooviState.rows[0].payout_permission_verified_at)return res.status(403).json({error:"Para publicar, conecte a Woovi, aceite a comissão de 15% e confirme a permissão Pix Out da sua conta.",code:"WOOVI_AUTHORIZATION_REQUIRED"});
- const {contentType,title,summary="",canonicalUrl="",assetUrl="",sourceName="",authorName="",rightsEvidenceUrl="",rightsDeclaration}=req.body||{};
- if(!["article","photo","video","audio"].includes(contentType)||!title||!rightsDeclaration)return res.status(400).json({error:"Tipo, título e declaração de direitos são obrigatórios"});
- const r=await query("INSERT INTO content_items(owner_user_id,content_type,title,summary,canonical_url,asset_url,source_name,author_name,rights_evidence_url,rights_declaration) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *",[req.user.sub,contentType,title,summary,canonicalUrl,assetUrl,sourceName,authorName,rightsEvidenceUrl,rightsDeclaration]);
- res.status(201).json({item:r.rows[0]});
+ const {contentType,title,summary="",canonicalUrl="",sourceName="",authorName="",rightsEvidenceUrl="",rightsDeclaration,assets=[]}=req.body||{};
+ const allowedTypes=["article","photo","video","audio","document","artwork","series"];
+ if(!allowedTypes.includes(contentType)||!String(title||"").trim()||!rightsDeclaration||!Array.isArray(assets)||assets.length<1||assets.length>20)return res.status(400).json({error:"Informe tipo, título, declaração de direitos e pelo menos um arquivo (máximo de 20)."});
+ if(!configureCloudinary())return res.status(503).json({error:"Cloudinary não configurado. Nenhum conteúdo foi publicado.",code:"CLOUDINARY_NOT_CONFIGURED"});
+ const verifiedAssets=[];
+ for(const asset of assets){
+  if(!asset?.publicId||!["image","video","raw"].includes(asset.resourceType)||asset.deliveryType!=="authenticated")return res.status(400).json({error:"Metadados de arquivo inválidos."});
+  const folder="licenca-news/"+req.user.sub+"/";
+  if(!String(asset.publicId).startsWith(folder))return res.status(403).json({error:"Arquivo não pertence à sua conta."});
+  const remote=await cloudinary.api.resource(asset.publicId,{resource_type:asset.resourceType,type:"authenticated"});
+  if(remote.public_id!==asset.publicId||!String(remote.folder||"").startsWith("licenca-news/"+req.user.sub))return res.status(403).json({error:"Não foi possível validar a propriedade do arquivo."});
+  verifiedAssets.push({publicId:remote.public_id,resourceType:remote.resource_type,deliveryType:remote.type,format:remote.format||asset.format||"",originalFilename:String(asset.originalFilename||"arquivo").slice(0,255),mimeType:String(asset.mimeType||"application/octet-stream").slice(0,150),bytes:Number(remote.bytes||asset.bytes||0)});
+ }
+ const item=await transaction(async client=>{
+  const created=await client.query("INSERT INTO content_items(owner_user_id,content_type,title,summary,canonical_url,asset_url,source_name,author_name,rights_evidence_url,rights_declaration) VALUES($1,$2,$3,$4,$5,NULL,$6,$7,$8,$9) RETURNING *",[req.user.sub,contentType,String(title).trim(),summary,canonicalUrl,sourceName,authorName,rightsEvidenceUrl,rightsDeclaration]);
+  for(const asset of verifiedAssets)await client.query("INSERT INTO content_assets(content_id,owner_user_id,cloudinary_public_id,resource_type,delivery_type,format,original_filename,mime_type,bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",[created.rows[0].id,req.user.sub,asset.publicId,asset.resourceType,asset.deliveryType,asset.format,asset.originalFilename,asset.mimeType,asset.bytes]);
+  return {...created.rows[0],assets:verifiedAssets.map(a=>({original_filename:a.originalFilename,mime_type:a.mimeType,bytes:a.bytes}))};
+ });
+ res.status(201).json({item,message:"Conteúdo e arquivos enviados com armazenamento protegido no Cloudinary."});
 }));
-app.get("/api/v1/content/mine",authRequired,asyncRoute(async(req,res)=>{const r=await query("SELECT * FROM content_items WHERE owner_user_id=$1 ORDER BY created_at DESC",[req.user.sub]);res.json({items:r.rows});}));
+app.get("/api/v1/content/mine",authRequired,asyncRoute(async(req,res)=>{const r=await query("SELECT c.*,COALESCE(json_agg(json_build_object('id',a.id,'original_filename',a.original_filename,'mime_type',a.mime_type,'bytes',a.bytes)) FILTER (WHERE a.id IS NOT NULL),'[]'::json) AS assets FROM content_items c LEFT JOIN content_assets a ON a.content_id=c.id WHERE c.owner_user_id=$1 GROUP BY c.id ORDER BY c.created_at DESC",[req.user.sub]);res.json({items:r.rows});}));
+app.get("/api/v1/content/:id/assets/:assetId/download",authRequired,asyncRoute(async(req,res)=>{
+ if(!configureCloudinary())return res.status(503).json({error:"Cloudinary não configurado."});
+ const found=await query("SELECT a.*,c.owner_user_id FROM content_assets a JOIN content_items c ON c.id=a.content_id WHERE c.id=$1 AND a.id=$2 AND c.status='approved'",[req.params.id,req.params.assetId]);
+ if(!found.rowCount)return res.status(404).json({error:"Arquivo não encontrado."});
+ const asset=found.rows[0];
+ let authorized=asset.owner_user_id===req.user.sub;
+ if(!authorized){const license=await query("SELECT 1 FROM issued_licenses WHERE content_id=$1 AND buyer_user_id=$2 AND status='active' AND starts_at<=now() AND expires_at>now() LIMIT 1",[req.params.id,req.user.sub]);authorized=license.rowCount>0;}
+ if(!authorized)return res.status(403).json({error:"Acesso ao arquivo não autorizado. É necessária uma licença ativa."});
+ const url=cloudinary.utils.private_download_url(asset.cloudinary_public_id,asset.format,{resource_type:asset.resource_type,type:"authenticated",expires_at:Math.floor(Date.now()/1000)+300,attachment:true});
+ res.json({url,expiresInSeconds:300});
+}));
 app.post("/api/v1/content/:id/offers",authRequired,asyncRoute(async(req,res)=>{
  const wooviState=await query("SELECT consented_at,payout_permission_status,payout_permission_verified_at FROM user_woovi_accounts WHERE user_id=$1",[req.user.sub]);
  if(!wooviState.rowCount||!wooviState.rows[0].consented_at||wooviState.rows[0].payout_permission_status!=="verified"||!wooviState.rows[0].payout_permission_verified_at)return res.status(403).json({error:"Para publicar, conecte a Woovi, aceite a comissão de 15% e confirme a permissão Pix Out da sua conta.",code:"WOOVI_AUTHORIZATION_REQUIRED"});
@@ -181,5 +227,24 @@ app.use((err,req,res,next)=>{
  const status=Number.isInteger(err?.status)&&err.status>=400&&err.status<600?err.status:500;
  res.status(status).json({error:status===500?"Erro interno do servidor":err.message||"Solicitação inválida"});
 });
+async function ensureMediaSchema(){
+ await query(`ALTER TABLE content_items DROP CONSTRAINT IF EXISTS content_items_content_type_check;
+ ALTER TABLE content_items ADD CONSTRAINT content_items_content_type_check CHECK (content_type = ANY (ARRAY['article','photo','video','audio','document','artwork','series']));
+ CREATE TABLE IF NOT EXISTS content_assets (
+  id BIGSERIAL PRIMARY KEY,
+  content_id BIGINT NOT NULL REFERENCES content_items(id) ON DELETE CASCADE,
+  owner_user_id TEXT NOT NULL,
+  cloudinary_public_id TEXT NOT NULL UNIQUE,
+  resource_type TEXT NOT NULL CHECK (resource_type IN ('image','video','raw')),
+  delivery_type TEXT NOT NULL DEFAULT 'authenticated' CHECK (delivery_type='authenticated'),
+  format TEXT,
+  original_filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  bytes BIGINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+ );
+ CREATE INDEX IF NOT EXISTS content_assets_content_idx ON content_assets(content_id);
+ CREATE INDEX IF NOT EXISTS content_assets_owner_idx ON content_assets(owner_user_id);`);
+}
 const port=process.env.PORT||4000;
-app.listen(port,"0.0.0.0",()=>console.log("Licença News API ouvindo na porta "+port));
+ensureMediaSchema().then(()=>app.listen(port,"0.0.0.0",()=>console.log("Licença News API ouvindo na porta "+port))).catch(error=>{console.error("Falha ao preparar armazenamento de mídia:",error);process.exit(1)});
