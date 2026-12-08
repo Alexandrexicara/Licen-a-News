@@ -95,7 +95,7 @@ app.patch("/api/v1/me/profile",authRequired,asyncRoute(async(req,res)=>{
 
 app.get("/api/v1/content",asyncRoute(async(req,res)=>{
  const {q="",type="",limit=30}=req.query;
- const r=await query("SELECT c.id,c.content_type,c.title,c.summary,c.canonical_url,c.asset_url,c.source_name,c.author_name,c.created_at,p.organization_name FROM content_items c LEFT JOIN publisher_profiles p ON p.user_id=c.owner_user_id WHERE c.status='approved' AND ($1='' OR c.title ILIKE '%'||$1||'%' OR c.summary ILIKE '%'||$1||'%') AND ($2='' OR c.content_type=$2) ORDER BY c.created_at DESC LIMIT $3",[q,type,Math.min(Math.max(Number(limit)||30,1),100)]);
+ const r=await query("SELECT c.id,c.content_type,c.title,c.summary,c.canonical_url,c.asset_url,c.source_name,c.author_name,c.created_at,c.sale_price_cents,c.sale_mode,c.parent_content_id,c.season_number,c.episode_number,ps.title AS parent_series_title,lo.id AS offer_id,p.organization_name FROM content_items c LEFT JOIN publisher_profiles p ON p.user_id=c.owner_user_id LEFT JOIN content_items ps ON ps.id=c.parent_content_id LEFT JOIN license_offers lo ON lo.content_id=c.id AND lo.active=true AND lo.purpose='reproduction' WHERE c.status='approved' AND ($1='' OR c.title ILIKE '%'||$1||'%' OR c.summary ILIKE '%'||$1||'%') AND ($2='' OR c.content_type=$2) ORDER BY c.created_at DESC LIMIT $3",[q,type,Math.min(Math.max(Number(limit)||30,1),100)]);
  res.json({items:r.rows});
 }));
 app.post("/api/v1/content",authRequired,asyncRoute(async(req,res)=>{
