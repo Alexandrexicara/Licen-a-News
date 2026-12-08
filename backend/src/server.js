@@ -34,7 +34,8 @@ app.post("/api/v1/uploads/sign",authRequired,asyncRoute(async(req,res)=>{
  const resourceType=String(mimeType).startsWith("image/")?"image":(String(mimeType).startsWith("video/")||String(mimeType).startsWith("audio/"))?"video":"raw";
  const timestamp=Math.floor(Date.now()/1000);
  const folder="licenca-news/"+req.user.sub;
- const publicId=folder+"/"+randomUUID();
+ const extension=resourceType==="raw"?(String(filename).match(/\.[A-Za-z0-9]{1,12}$/)?.[0]||""):"";
+ const publicId=folder+"/"+randomUUID()+extension;
  const params={public_id:publicId,timestamp,type:"authenticated"};
  const signature=cloudinary.utils.api_sign_request(params,process.env.CLOUDINARY_API_SECRET);
  res.json({cloudName:process.env.CLOUDINARY_CLOUD_NAME,apiKey:process.env.CLOUDINARY_API_KEY,resourceType,deliveryType:"authenticated",publicId,timestamp,signature});
