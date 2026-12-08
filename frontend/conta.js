@@ -45,8 +45,8 @@ $("#contentForm").addEventListener("submit",async e=>{
  try{
   const assets=[];
   for(let i=0;i<files.length;i++){message.textContent="Enviando arquivo "+(i+1)+" de "+files.length+"...";assets.push(await uploadContentFile(files[i]))}
-  data.salePriceCents=Math.round(price*100);data.saleMode=data.saleMode||"individual";
-  data.parentContentId=data.parentContentId||null;data.seasonNumber=data.seasonNumber?Number(data.seasonNumber):null;data.episodeNumber=data.episodeNumber?Number(data.episodeNumber):null;
+  data.salePriceCents=Math.round(price*100);data.saleMode=data.contentType==="series"?"bundle":"individual";
+  const isEpisode=data.contentType==="episode";data.parentContentId=isEpisode?Number(data.parentContentId):null;data.seasonNumber=isEpisode?Number(data.seasonNumber):null;data.episodeNumber=isEpisode?Number(data.episodeNumber):null;
   delete data.salePrice;delete data.files;data.assets=assets;
   await api("/api/v1/content",{method:"POST",body:JSON.stringify(data)});
   form.reset();updateCreatorFields();message.textContent="Produto e arquivos enviados para revisão. O preço foi registrado.";
