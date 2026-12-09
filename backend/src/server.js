@@ -53,6 +53,7 @@ app.post("/api/v1/auth/register",asyncRoute(async(req,res)=>{
  const user=await transaction(async client=>{
   const result=await client.query("INSERT INTO app_users(id,name,email,password_hash,role) VALUES($1,$2,$3,$4,'user') RETURNING id,name,email,role",[id,String(name).trim(),normalizedEmail,hash]);
   await client.query("INSERT INTO publisher_profiles(user_id,account_type,organization_name,website_url,contact_phone) VALUES($1,$2,$3,$4,$5)",[id,accountType,organizationName,websiteUrl,contactPhone]);
+  await client.query("INSERT INTO publisher_hosting_plans(user_id) VALUES($1) ON CONFLICT(user_id) DO NOTHING",[id]);
   return {...result.rows[0],account_type:accountType};
  });
  res.status(201).json({user:cleanUser(user),token:signToken(user)});
