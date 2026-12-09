@@ -53,6 +53,7 @@ app.post("/api/v1/auth/register",asyncRoute(async(req,res)=>{
  const user=await transaction(async client=>{
   const result=await client.query("INSERT INTO app_users(id,name,email,password_hash,role) VALUES($1,$2,$3,$4,'user') RETURNING id,name,email,role",[id,String(name).trim(),normalizedEmail,hash]);
   await client.query("INSERT INTO publisher_profiles(user_id,account_type,organization_name,website_url,contact_phone) VALUES($1,$2,$3,$4,$5)",[id,accountType,organizationName,websiteUrl,contactPhone]);
+  await client.query("INSERT INTO publisher_hosting_plans(user_id) VALUES($1) ON CONFLICT(user_id) DO NOTHING",[id]);
   return {...result.rows[0],account_type:accountType};
  });
  res.status(201).json({user:cleanUser(user),token:signToken(user)});
@@ -67,6 +68,23 @@ app.get("/api/v1/me",authRequired,asyncRoute(async(req,res)=>{
  const r=await query("SELECT u.id,u.name,u.email,u.role,p.account_type,p.organization_name,p.website_url,p.contact_phone,p.verification_status,p.rights_declaration FROM app_users u LEFT JOIN publisher_profiles p ON p.user_id=u.id WHERE u.id=$1",[req.user.sub]);
  if(!r.rowCount)return res.status(404).json({error:"Usuário não encontrado"});
  res.json({user:r.rows[0]});
+}));
+app.get("/api/v1/me/hosting-plan",authRequired,asyncRoute(async(req,res)=>{
+ const r=await query("SELECT hosting_fee_cents,hosting_fee_paid_at,commission_percent,payment_reference FROM publisher_hosting_plans WHERE user_id=$1",[req.user.sub]);
+ const p=r.rows[0]||{hosting_fee_cents:0,hosting_fee_paid_at:null,commission_percent:30,payment_reference:null};
+ res.json({hostingFeeCents:Number(p.hosting_fee_cents),hostingFeePaidAt:p.hosting_fee_paid_at,commissionPercent:Number(p.commission_percent),paymentReference:p.payment_reference,hostingFee:"one_time"});
+}));
+app.patch("/api/v1/admin/hosting-plan/:userId",authRequired,adminRequired,asyncRoute(async(req,res)=>{
+ const paid=req.body?.hostingFeePaid===true;
+ const reference=String(req.body?.paymentReference||"").trim().slice(0,160)||null;
+ if(paid&&!reference)return res.status(400).json({error:"Informe a referência do pagamento recebido antes de ativar a comissão de 15%."});
+ const r=await query(`INSERT INTO publisher_hosting_plans(user_id,hosting_fee_cents,hosting_fee_paid_at,commission_percent,payment_reference,updated_at)
+ VALUES($1,$2,CASE WHEN $3 THEN now() ELSE NULL END,CASE WHEN $3 THEN 15 ELSE 30 END,$4,now())
+ ON CONFLICT(user_id) DO UPDATE SET hosting_fee_cents=EXCLUDED.hosting_fee_cents,hosting_fee_paid_at=EXCLUDED.hosting_fee_paid_at,commission_percent=EXCLUDED.commission_percent,payment_reference=EXCLUDED.payment_reference,updated_at=now()
+ RETURNING user_id,hosting_fee_cents,hosting_fee_paid_at,commission_percent,payment_reference`,[req.params.userId,paid?100000:0,paid,reference]);
+ if(!r.rowCount)return res.status(404).json({error:"Conta não encontrada."});
+ await query("UPDATE user_woovi_accounts SET consented_at=NULL,consent_version=NULL,payout_permission_status='pending',payout_permission_verified_at=NULL,updated_at=now() WHERE user_id=$1",[req.params.userId]);
+ res.json({plan:r.rows[0],message:"Plano atualizado. O titular deverá aceitar novamente a comissão e validar o Pix Out."});
 }));
 app.get("/api/v1/me/elevenlabs",authRequired,asyncRoute(async(req,res)=>{
  res.json(await getElevenLabsKeyStatus(req.user.sub));
@@ -260,7 +278,17 @@ async function ensureMediaSchema(){
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
  );
  CREATE INDEX IF NOT EXISTS content_assets_content_idx ON content_assets(content_id);
- CREATE INDEX IF NOT EXISTS content_assets_owner_idx ON content_assets(owner_user_id);`);
+ CREATE INDEX IF NOT EXISTS content_assets_owner_idx ON content_assets(owner_user_id);
+ CREATE TABLE IF NOT EXISTS publisher_hosting_plans (
+  user_id TEXT PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+  hosting_fee_cents BIGINT NOT NULL DEFAULT 0 CHECK (hosting_fee_cents IN (0,100000)),
+  hosting_fee_paid_at TIMESTAMPTZ,
+  commission_percent INTEGER NOT NULL DEFAULT 30 CHECK (commission_percent IN (15,30)),
+  payment_reference TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK ((hosting_fee_paid_at IS NULL AND commission_percent=30) OR (hosting_fee_paid_at IS NOT NULL AND commission_percent=15))
+ );
+ INSERT INTO publisher_hosting_plans(user_id) SELECT id FROM app_users ON CONFLICT(user_id) DO NOTHING;`);
 }
 const port=process.env.PORT||4000;
 ensureMediaSchema().then(()=>app.listen(port,"0.0.0.0",()=>console.log("Licença News API ouvindo na porta "+port))).catch(error=>{console.error("Falha ao preparar armazenamento de mídia:",error);process.exit(1)});

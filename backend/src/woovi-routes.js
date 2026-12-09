@@ -31,11 +31,13 @@ router.post("/me/authorization",authRequired,asyncRoute(async(req,res)=>{
   if(req.body?.accepted!==true) return res.status(400).json({error:"É necessário aceitar expressamente a autorização da comissão."});
   const account=await getWooviAccount(req.user.sub);
   if(!account) return res.status(409).json({error:"Conecte primeiro sua conta Woovi."});
-  const version="licenca-news-commission-15-v1";
+  const plan=await query("SELECT commission_percent FROM publisher_hosting_plans WHERE user_id=$1",[req.user.sub]);
+  const commissionPercent=Number(plan.rows[0]?.commission_percent||30);
+  const version="licenca-news-commission-"+commissionPercent+"-v2";
   const hint=String(process.env.WOOVI_PLATFORM_PIX_KEY||"").replace(/^(.{2}).+(@.+)$/,"$1••••$2");
   await query("UPDATE user_woovi_accounts SET consented_at=now(),consent_version=$2,consent_destination_hint=$3,payout_permission_status='pending',payout_permission_verified_at=NULL,updated_at=now() WHERE user_id=$1",[req.user.sub,version,hint]);
-  await query("INSERT INTO woovi_authorization_audit(user_id,action,consent_version,destination_hint,details) VALUES($1,'commission_consent_accepted',$2,$3,$4::jsonb)",[req.user.sub,version,hint,JSON.stringify({commissionPercent:15,accepted:true})]);
-  res.json({consented:true,commissionPercent:15,payoutPermissionStatus:"pending",message:"Autorização registrada. Falta comprovar a permissão Pix Out da Woovi."});
+  await query("INSERT INTO woovi_authorization_audit(user_id,action,consent_version,destination_hint,details) VALUES($1,'commission_consent_accepted',$2,$3,$4::jsonb)",[req.user.sub,version,hint,JSON.stringify({commissionPercent,accepted:true})]);
+  res.json({consented:true,commissionPercent,payoutPermissionStatus:"pending",message:"Autorização registrada. Falta comprovar a permissão Pix Out da Woovi."});
 }));
 router.post("/me/verify-payout",authRequired,asyncRoute(async(req,res)=>{
   if(req.body?.confirmTestTransfer!==true) return res.status(400).json({error:"Confirme expressamente o envio de um Pix real de R$ 0,01 para validar a permissão."});
@@ -171,7 +173,9 @@ webhooks.post("/:userId/:token",asyncRoute(async(req,res)=>{
       if(Number(charge.value)!==Number(order.gross_amount_cents))throw new Error("Valor do webhook Woovi não confere com o pedido.");
       if(order.status==="paid")return order;
       if(order.status!=="accepted")throw new Error("Pedido não está aprovado para pagamento.");
-      const fee=Math.round(Number(order.gross_amount_cents)*0.15);
+      const plan=await client.query("SELECT commission_percent FROM publisher_hosting_plans WHERE user_id=$1",[order.publisher_user_id]);
+      const commissionPercent=Number(plan.rows[0]?.commission_percent||30);
+      const fee=Math.round(Number(order.gross_amount_cents)*commissionPercent/100);
       await client.query(`UPDATE license_orders SET status='paid',platform_fee_cents=$2,creator_net_cents=$3,paid_at=now(),woovi_paid_at=now(),updated_at=now() WHERE id=$1`,
         [order.id,fee,Number(order.gross_amount_cents)-fee]);
       await client.query(`INSERT INTO woovi_payouts(order_id,user_id,correlation_id,amount_cents,status)
@@ -181,7 +185,7 @@ webhooks.post("/:userId/:token",asyncRoute(async(req,res)=>{
     });
     if(paid) {
       try {
-        const fee=Number(paid.platform_fee_cents||Math.round(Number(paid.gross_amount_cents)*0.15));
+        const fee=Number(paid.platform_fee_cents||0);
         const payout=await createPlatformCommissionPayout({appId:account.appId,orderId:paid.id,userId:req.params.userId,amountCents:fee});
         await query("UPDATE woovi_payouts SET status='approved',provider_reference=$2,error_message=NULL,updated_at=now() WHERE order_id=$1",
           [paid.id,payout.providerReference]);
